@@ -1,0 +1,330 @@
+// ═══════════════════════════════════════════════════════════════
+// MAS Digital Converter v6 — Prisma Schema
+// PRD: Pay-per-page saldo system + API-based architecture
+//
+// Database: PostgreSQL (production & development)
+// ═══════════════════════════════════════════════════════════════
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────────────────────────────────────
+// 1. REGISTRATION  (Data pendaftaran user, sebelum token dibuat)
+//    PRD §5.1 — Form: nama, WA, email, tipe akun, perusahaan
+// ─────────────────────────────────────────────────────────────
+model Registration {
+  id             String    @id @default(cuid())
+  nama           String
+  whatsapp       String
+  email          String    @unique
+  tipeAkun       String    @default("individu") // individu | perusahaan
+  namaPerusahaan String?
+  bidangUsaha    String?
+  source         String    @default("organic")   // organic | meta_ads | lynk
+  isVerified     Boolean   @default(false)
+  verifiedAt     DateTime?
+  token          Token?
+
+// ── Lynk.id Integration ────────────────────────────
+paket          String?   // paket yang dipilih: GRATIS, STARTER, PROFESSIONAL, AGENCY
+lynkRefId      String?   @unique               // refId dari payload Lynk.id (deduplication)
+lynkMessageId  String?   // message_id dari payload Lynk.id
+
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([email])
+  @@index([isVerified])
+  @@index([source]) // set sumber dari Lynk.id
+  @@index([paket]) // set paket yang dipilih dari Lynk.id
+  @@map("registrations")
+}
+
+// ─────────────────────────────────────────────────────────────
+// 2. TOKEN  (Akun user — auth via token unik, bukan email/password)
+//    PRD §5.1, §5.2 — Saldo, tipe akun, device-lock
+// ─────────────────────────────────────────────────────────────
+model Token {
+  id             String       @id @default(cuid())
+  token          String       @unique // e.g. MAS-A1B2C3
+  registrationId String       @unique
+  registration   Registration @relation(fields: [registrationId], references: [id], onDelete: Cascade)
+
+  // ── Saldo ─────────────────────────────────────────────
+  saldoRupiah    Int @default(0)
+  // [DEPRECATED] freePages fields kept for SQLite compat, no longer used
+  freePagesTotal Int @default(0)
+  freePagesUsed  Int @default(0)
+
+  // ── Akun ───────────────────────────────────────────────
+  tipeAkun   String  @default("individu") // individu | perusahaan
+  role       String  @default("user")     // user | staff | super_admin
+  isInternal Boolean @default(false) // token staff/admin MAS (unlimited, non-komersial — PRD §5.2)
+  isActive   Boolean @default(true)
+
+  // ── Device Lock (PRD §5.8) ────────────────────────────
+  deviceId    String? // fingerprint perangkat terakhir login
+  lastLoginAt DateTime?
+  lastLoginIp String?
+
+  // ── Relations ──────────────────────────────────────────
+  walletTransactions WalletTransaction[]
+  pageUsageLogs      PageUsageLog[]
+  topupTransactions  TopupTransaction[]
+  voucherUses        VoucherUse[]
+  companyBonus       CompanyBonus?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([token])
+  @@index([isActive])
+  @@index([tipeAkun])
+  @@map("tokens")
+}
+
+// ─────────────────────────────────────────────────────────────
+// 3. WALLET TRANSACTIONS  (Audit trail saldo — PRD §5.3, §5.6, §5.10)
+//    Mencatat: topup, potongan convert, refund, bonus
+// ─────────────────────────────────────────────────────────────
+model WalletTransaction {
+  id      String @id @default(cuid())
+  tokenId String
+  token   Token  @relation(fields: [tokenId], references: [id], onDelete: Cascade)
+
+  // ── Tipe & Nilai ──────────────────────────────────────
+  type   String // topup | deduct | refund | bonus | bonus_promo
+  amount Int    @default(0) // Rupiah (+topup/refund/bonus)
+  pages  Int    @default(0) // [DEPRECATED] kept for compat, no longer used
+
+  // ── Konteks ───────────────────────────────────────────
+  toolSlug    String? // tool yang dipakai (null untuk topup/bonus global)
+  description String // deskripsi human-readable
+  referenceId String? // FK ke TopupTransaction.id atau PageUsageLog.id (untuk tracing)
+
+  // ── Relations (opsional, 1:1 ke topup) ───────────────
+  topupTransaction TopupTransaction?
+
+  createdAt DateTime @default(now())
+
+  @@index([tokenId])
+  @@index([type])
+  @@index([createdAt])
+  @@map("wallet_transactions")
+}
+
+// ─────────────────────────────────────────────────────────────
+// 4. PAGE USAGE LOG  (Riwayat convert per job — PRD §5.3, §5.4, §5.10)
+//    Satu baris = satu file yang di-convert
+// ─────────────────────────────────────────────────────────────
+model PageUsageLog {
+  id      String @id @default(cuid())
+  tokenId String
+  token   Token  @relation(fields: [tokenId], references: [id], onDelete: Cascade)
+
+  // ── Job grouping (batch upload) ───────────────────────
+  jobId    String? // ID batch — file-file dalam 1x upload punya jobId sama
+  jobOrder Int? // urutan file dalam batch
+
+  // ── Tool & File ───────────────────────────────────────
+  toolSlug String
+  toolName String // denormalized untuk tampilan cepat
+  fileName String? // nama file asli yang diupload
+
+  // ── Halaman & Biaya (PRD §5.2, §5.4) ────────────────
+  pages      Int    @default(1) // jumlah halaman (atau 1 untuk rename-faktur per file)
+  costRupiah Int    @default(0) // 0=bila pakai free pages
+  costType   String @default("saldo") // saldo | mixed (free removed)
+
+  // ── Status (PRD §5.3, §5.6) ─────────────────────────
+  status       String  @default("pending") // pending | processing | success | failed | refunded
+  errorMessage String? // keterangan error jika gagal (PRD §5.6)
+
+  // ── IP Address ──────────────────────────────────────
+  ipAddress    String? // IP pengguna saat convert
+
+  // ── File Paths ────────────────────────────────────────
+  sourceFileUrl String? // path file PDF yang diupload
+  resultFileUrl String? // path file Excel hasil convert
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([tokenId])
+  @@index([jobId])
+  @@index([toolSlug])
+  @@index([status])
+  @@index([createdAt])
+  @@map("page_usage_log")
+}
+
+// ─────────────────────────────────────────────────────────────
+// 5. TOPUP TRANSACTION  (Riwayat pembayaran QRIS — PRD §5.2, §5.3)
+//    Setiap top-up saldo dicatat di sini + di wallet_transactions
+// ─────────────────────────────────────────────────────────────
+model TopupTransaction {
+  id      String @id @default(cuid())
+  tokenId String
+  token   Token  @relation(fields: [tokenId], references: [id], onDelete: Cascade)
+
+  // ── Pembayaran ────────────────────────────────────────
+  amount               Int // nominal dalam Rupiah
+  paymentMethod        String  @default("qris")
+  paymentGateway       String  @default("midtrans")
+  gatewayOrderId       String? // order ID kita yang dikirim ke gateway
+  gatewayTransactionId String? @unique // transaction ID dari gateway (SNAP token)
+  gatewayStatus        String? // status mentah dari gateway
+  snapToken            String? // Midtrans snap_token untuk reopen payment dari riwayat  ← BARU
+
+  // ── QR Code & Expired ─────────────────────────────────
+  status       String    @default("pending") // pending | success | failed | expired
+  qrCodeUrl    String? // URL gambar QR code QRIS
+  qrCodeBase64 String? // base64 QR code (fallback)
+  expiresAt    DateTime? // batas waktu pembayaran QRIS
+
+  // ── Konfirmasi ────────────────────────────────────────
+  paidAt     DateTime?
+  paidAmount Int? // jumlah yang dibayar (bisa beda dari amount jika ada fee)
+
+  // ── Link ke wallet ────────────────────────────────────
+  walletTransactionId String?            @unique
+  walletTransaction   WalletTransaction? @relation(fields: [walletTransactionId], references: [id])
+
+  // ── Voucher (opsional) ────────────────────────────────
+  voucherId String?
+  voucher   Voucher? @relation(fields: [voucherId], references: [id])
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([tokenId])
+  @@index([status])
+  @@index([gatewayTransactionId])
+  @@index([createdAt])
+  @@map("topup_transactions")
+}
+
+// ─────────────────────────────────────────────────────────────
+// 6. SYSTEM SETTINGS  (Parameter operasional — PRD §5.8)
+//    Key-value store yang bisa diubah admin tanpa coding/deploy
+// ─────────────────────────────────────────────────────────────
+model SystemSetting {
+  id          String   @id @default(cuid())
+  key         String   @unique
+  value       String
+  label       String? // nama tampilan di Admin Panel
+  description String? // penjelasan untuk admin
+  type        String   @default("string") // string | number | boolean
+  updatedAt   DateTime @updatedAt
+
+  @@map("system_settings")
+}
+
+// ─────────────────────────────────────────────────────────────
+// 7. TOOL CONFIG  (Konfigurasi per-tool — PRD §5.8)
+//    Harga, status aktif, maintenance — masing-masing tool independen
+// ─────────────────────────────────────────────────────────────
+model ToolConfig {
+  id          String  @id @default(cuid())
+  toolSlug    String  @unique // e.g. mutasi-bca, rename-faktur
+  toolName    String // nama tampilan, e.g. "Rekening Koran BCA"
+  category    String // bank | pajak
+  icon        String // nama icon Lucide, e.g. "Building2"
+  description String?
+
+  // ── Pricing (PRD §5.2, §5.8) ────────────────────────
+  pricePerUnit Int    @default(1000) // Rupiah per unit (halaman / file)
+  pricingUnit  String @default("page") // page | file
+
+  // ── Status (PRD §5.8) ────────────────────────────────
+  isActive           Boolean @default(true)
+  isMaintenance      Boolean @default(false)
+  maintenanceMessage String? // pesan kustom yang ditampilkan ke user saat maintenance
+
+  // ── Display ───────────────────────────────────────────
+  color       String? // tailwind color class, e.g. "text-blue-600"
+  bgColor     String? // e.g. "bg-blue-50"
+  borderColor String? // e.g. "border-blue-200 hover:border-blue-400"
+  sortOrder   Int     @default(0)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("tool_configs")
+}
+
+// ─────────────────────────────────────────────────────────────
+// 8. VOUCHER  (Kode voucher bonus saldo — PRD §5.8)
+//    User memasukkan kode saat topup, bonus saldo, min 50rb
+// ─────────────────────────────────────────────────────────────
+model Voucher {
+  id             String    @id @default(cuid())
+  code           String    @unique // e.g. "MAS-PROMO2026"
+  bonusPages     Int       @default(5000) // nominal saldo bonus (Rp)
+  minTopupAmount Int       @default(50000) // minimum topup (Rupiah)
+  maxUses        Int? // null = unlimited
+  currentUses    Int       @default(0) // counter penggunaan
+  isActive       Boolean   @default(true)
+  expiresAt      DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  uses             VoucherUse[]
+  topupTransactions TopupTransaction[]
+
+  @@index([code])
+  @@index([isActive])
+  @@map("vouchers")
+}
+
+// ─────────────────────────────────────────────────────────────
+// 9. VOUCHER USE  (Tracking siapa pakai voucher apa — PRD §5.8)
+//    1 user = 1x pemakaian per kode voucher (mencegah double-use)
+//    bonusPages field repurposed: stores nominal saldo bonus (Rp)
+// ─────────────────────────────────────────────────────────────
+model VoucherUse {
+  id         String   @id @default(cuid())
+  tokenId    String
+  token      Token    @relation(fields: [tokenId], references: [id], onDelete: Cascade)
+  voucherId  String
+  voucher    Voucher  @relation(fields: [voucherId], references: [id], onDelete: Cascade)
+  bonusPages Int // nominal saldo bonus (Rp) yang didapat
+  grantedAt  DateTime @default(now())
+
+  @@unique([tokenId, voucherId]) // 1 user = 1x per voucher
+  @@index([tokenId])
+  @@index([voucherId])
+  @@map("voucher_uses")
+}
+
+// ─────────────────────────────────────────────────────────────
+// 10. COMPANY BONUS  (Bonus tipe perusahaan — MAS Cloud + Coretax)
+//     Kredensial MAS Cloud (username, password) & URL Coretax Extension
+//     Dikirim admin melalui panel, ditampilkan di dashboard user
+// ─────────────────────────────────────────────────────────────
+model CompanyBonus {
+  id        String   @id @default(cuid())
+  tokenId   String   @unique
+  token     Token    @relation(fields: [tokenId], references: [id], onDelete: Cascade)
+
+  // ── MAS Cloud 5GB ────────────────────────────────────
+  cloudUsername String? // username akun MAS Cloud
+  cloudPassword String? // password akun MAS Cloud
+  cloudUrl String? // url akun MAS Cloud
+
+  // ── Coretax Bulk Download Extension ──────────────────
+  coretaxUrl String? // URL akses Coretax Bulk Download Extension
+
+  sentAt   DateTime @default(now())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([tokenId])
+  @@map("company_bonus")
+}
